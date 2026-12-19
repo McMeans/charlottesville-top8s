@@ -28,7 +28,7 @@ jobs:
           fi
 
   review:
-    # Same-repo PRs only: a fork's PR never runs this job, so it can't spend API quota.
+    # Same-repo PRs only: a fork's PR never runs this job, so it can't spend the subscription.
     if: github.event.pull_request.head.repo.full_name == github.repository
     # No `needs: test`: the review runs alongside the tests, so it lands in minutes.
     runs-on: ubuntu-latest
@@ -50,7 +50,7 @@ jobs:
             echo "same=true" >> "$GITHUB_OUTPUT"
           else
             echo "same=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::This PR changes .github/workflows/ci.yml, so the Gemini review is skipped. It runs again once the change is on ${{ github.base_ref }}."
+            echo "::notice::This PR changes .github/workflows/ci.yml, so the Claude review is skipped. It runs again once the change is on ${{ github.base_ref }}."
           fi
       - name: Comment that the review was skipped
         if: steps.wf.outputs.same != 'true'
@@ -60,46 +60,18 @@ jobs:
         run: |
           gh pr comment ${{ github.event.pull_request.number }} -R ${{ github.repository }} --body \
             "## Verdict: Review skipped
-          Commit $SHA changes \`.github/workflows/ci.yml\`. The Gemini review only runs a workflow identical to \`${{ github.base_ref }}\`'s, so it can't review this change. It runs on the next PR after this one merges."
-      - name: Run Gemini 4 Neon High PR review
-        if: steps.wf.outputs.same == 'true'
-        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          Commit $SHA changes \`.github/workflows/ci.yml\`. The Claude review only runs a workflow identical to \`${{ github.base_ref }}\`'s, so it can't review this change. It runs on the next PR after this one merges."
+      - if: steps.wf.outputs.same == 'true'
+        uses: anthropics/claude-code-action@v1
         with:
-          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          # Gemini 4 Neon defaults to HIGH thinking level with a 1M-token context window.
-          gemini_model: gemini-4-neon
-          settings: |-
-            {
-              "model": {
-                "maxSessionTurns": 35
-              },
-              "tools": {
-                "core": [
-                  "read_file",
-                  "grep_search",
-                  "glob",
-                  "list_directory",
-                  "run_shell_command(gh pr view)",
-                  "run_shell_command(gh pr diff)",
-                  "run_shell_command(gh pr review)",
-                  "run_shell_command(gh api)",
-                  "run_shell_command(git diff)",
-                  "run_shell_command(git log)",
-                  "run_shell_command(git show)"
-                ]
-              }
-            }
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          show_full_output: true
+          claude_args: >-
+            --model claude-sonnet-5-5 --max-turns 30
+            --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr review:*),Bash(git diff:*),Bash(git log:*),Edit(//tmp/**),Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment"
           prompt: |
-            Review PR #${{ github.event.pull_request.number }} (commit ${{ github.event.pull_request.head.sha }})
-            in ${{ github.repository }} using the checks in .agents/skills/pr-review/SKILL.md.
-
-            Use your full context window and deep reasoning: don't review diff hunks in isolation. Read the full
-            modified Django views, models, templates, migrations, `mysite/settings.py`, `requirements.txt`,
-            `Dockerfile`, and `fly.toml` to verify end-to-end behavior, asset/static paths, auth/CSRF safety, and
-            deployment compatibility. Only report findings with a concrete, verified failure path.
+            Review PR #${{ github.event.pull_request.number }} in ${{ github.repository }} using the checks in
+            .agents/skills/pr-review/SKILL.md.
 
             Sort every finding into one tier:
             - Blocker: broken route or 500 on normal user input, broken graphic generation, missing migration or
@@ -108,20 +80,17 @@ jobs:
               fragile static/media path, performance regression), but not breaking anything.
             - Nit: optional polish. Never a reason to hold the PR.
 
-            Submitting the review (exactly ONE formal review):
-            - Prefer a single atomic `gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews --method POST --input -`
-              call containing `commit_id: "${{ github.event.pull_request.head.sha }}"`, `event` ("APPROVE" or
-              "REQUEST_CHANGES"), `body`, and `comments` (at most 5 Blocker or Should inline comments pointing at
-              added/modified lines in the diff, each with `path`, `line`, `side: "RIGHT"`, and a 1–2 sentence `body`;
-              no inline comments for Nits).
-            - If the API rejects an inline comment line (422), retry without `comments` or submit with
-              `gh pr review ${{ github.event.pull_request.number }} --approve|--request-changes --body-file -`.
+            Inline comments: for at most 5 Blocker or Should findings that point at one changed line,
+            add an inline comment with mcp__github_inline_comment__create_inline_comment. Keep each to
+            one or two sentences. No inline comments for Nits.
 
+            Then submit exactly one review with `gh pr review ${{ github.event.pull_request.number }}`
+            and --body-file. Write the body to a file under /tmp first (writing files is allowed there only).
             Choose the verdict:
-            - Approved (APPROVE): no findings.
-            - Approved with nits (APPROVE): only Nits.
-            - Changes requested (REQUEST_CHANGES): at least one Should, no Blockers.
-            - Blocked (REQUEST_CHANGES): at least one Blocker, or you couldn't review the change.
+            - Approved (--approve): no findings.
+            - Approved with nits (--approve): only Nits.
+            - Changes requested (--request-changes): at least one Should, no Blockers.
+            - Blocked (--request-changes): at least one Blocker, or you couldn't review the change.
 
             Body format:
             ## Verdict: <Approved | Approved with nits | Changes requested | Blocked>
@@ -142,6 +111,6 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           n=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" --paginate \
-            --jq "[.[] | select(.commit_id == \"$SHA\" and .user.login == \"github-actions[bot]\" and .state != \"COMMENTED\")] | length")
-          echo "Reviews from github-actions[bot] on $SHA: $n"
-          [ "$n" -gt 0 ] || { echo "::error::The Gemini review bot finished without posting a review."; exit 1; }
+            --jq "[.[] | select(.commit_id == \"$SHA\" and .user.login == \"claude[bot]\" and .state != \"COMMENTED\")] | length")
+          echo "Reviews from claude[bot] on $SHA: $n"
+          [ "$n" -gt 0 ] || { echo "::error::The review bot finished without posting a review."; exit 1; }
